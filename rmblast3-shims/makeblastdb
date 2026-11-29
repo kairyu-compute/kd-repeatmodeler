@@ -1,0 +1,88 @@
+#!/usr/bin/env perl
+#
+# Clean FASTA-backed makeblastdb shim for RMBlast 3.x (Rust) workflows inside
+# MudiRepeat / RepeatModeler. Copies the input FASTA to the database base path
+# and writes placeholder BLAST index files so BuildDatabase and RepeatModeler
+# operate without NCBI BLAST+ C++ index builders.
+
+use strict;
+use warnings;
+use File::Copy qw(copy);
+use File::Spec;
+
+my $in_file  = "";
+my $out_name = "";
+my $dbtype   = "nucl";
+
+my @args = @ARGV;
+my $i    = 0;
+while ( $i < @args ) {
+    my $a = $args[$i];
+    if ( $a eq "-in" ) {
+        $in_file = $args[ ++$i ] // "";
+    }
+    elsif ( $a =~ /^-in=(.+)$/ ) {
+        $in_file = $1;
+    }
+    elsif ( $a eq "-out" ) {
+        $out_name = $args[ ++$i ] // "";
+    }
+    elsif ( $a =~ /^-out=(.+)$/ ) {
+        $out_name = $1;
+    }
+    elsif ( $a eq "-dbtype" ) {
+        $dbtype = $args[ ++$i ] // "";
+    }
+    elsif ( $a =~ /^-dbtype=(.+)$/ ) {
+        $dbtype = $1;
+    }
+    elsif ( $a eq "-parse_seqids" || $a eq "-hash_index" ) {
+        # Accepted no-op for FASTA-backed RMBlast 3.x databases.
+    }
+    elsif ( $a eq "-blastdb_version" || $a eq "-title" || $a eq "-max_file_sz" ) {
+        $i++;
+    }
+    elsif ( $a =~ /^-(?:blastdb_version|title|max_file_sz)=/ ) {
+        # Accepted no-op.
+    }
+    elsif ( $a eq "-version" || $a eq "--version" ) {
+        print "makeblastdb: MudiRepeat RMBlast 3.x FASTA shim\n";
+        exit 0;
+    }
+    elsif ( $a eq "-h" || $a eq "-help" || $a eq "--help" ) {
+        print "Usage: makeblastdb -in <fasta> -out <base> -dbtype nucl\n";
+        exit 0;
+    }
+    else {
+        die "[makeblastdb] Error: option not supported by RMBlast 3.x shim: $a\n";
+    }
+    $i++;
+}
+
+die "[makeblastdb] Error: -in <file> is required\n" unless $in_file ne "";
+die "[makeblastdb] Error: input file not found: $in_file\n" unless -f $in_file;
+die "[makeblastdb] Error: -dbtype prot is not supported by RMBlast 3.x (nucleotide only)\n"
+    if $dbtype eq "prot";
+die "[makeblastdb] Error: unknown -dbtype '$dbtype' (supported: nucl)\n"
+    unless $dbtype eq "nucl";
+
+my $base = $out_name ne "" ? $out_name : $in_file;
+
+my @st_in  = stat($in_file);
+my @st_out = stat($base);
+my $same   = ( @st_in && @st_out && $st_in[0] == $st_out[0] && $st_in[1] == $st_out[1] );
+if ( !$same ) {
+    my $tmp = "$base.tmp.$$";
+    copy( $in_file, $tmp ) or die "[makeblastdb] Error: failed to copy $in_file to $tmp: $!\n";
+    rename( $tmp, $base )  or die "[makeblastdb] Error: failed to move $tmp to $base: $!\n";
+}
+
+for my $ext (qw(ndb nhr nin njs nog nos not nsq ntf nto)) {
+    my $idx = "$base.$ext";
+    open my $fh, ">", $idx or die "[makeblastdb] Error: cannot write $idx: $!\n";
+    print $fh "dummy\n";
+    close $fh;
+}
+
+print STDERR "[makeblastdb] Done: $base (FASTA-backed RMBlast 3.x database)\n";
+exit 0;

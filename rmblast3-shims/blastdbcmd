@@ -1,0 +1,208 @@
+#!/usr/bin/env perl
+#
+# Clean FASTA-backed blastdbcmd shim for RMBlast 3.x (Rust) workflows inside
+# MudiRepeat / RepeatModeler. Handles -info, -entry, -entry_batch, -outfmt,
+# -out, BuildDatabase .translation tables, and 0-byte empty FASTA files cleanly
+# in pure Perl across macOS and Linux.
+
+use strict;
+use warnings;
+use Cwd qw(abs_path);
+use File::Basename qw(basename dirname);
+
+my $db          = "";
+my $entry       = "";
+my $entry_batch = "";
+my $outfmt      = "";
+my $out_file    = "";
+my $info        = 0;
+
+my @args = @ARGV;
+my $i    = 0;
+while ( $i < @args ) {
+    my $a = $args[$i];
+    if    ( $a eq "-db" )          { $db          = $args[ ++$i ] // ""; }
+    elsif ( $a eq "-entry" )       { $entry       = $args[ ++$i ] // ""; }
+    elsif ( $a eq "-entry_batch" ) { $entry_batch = $args[ ++$i ] // ""; }
+    elsif ( $a eq "-outfmt" )      { $outfmt      = $args[ ++$i ] // ""; }
+    elsif ( $a eq "-out" )         { $out_file    = $args[ ++$i ] // ""; }
+    elsif ( $a eq "-info" )        { $info        = 1; }
+    elsif ( $a eq "-dbtype" || $a eq "-line_length" ) { $i++; }
+    elsif ( $a eq "-ctrl_a" || $a eq "-target_only" || $a eq "-long_seqids" ) { }
+    elsif ( $a =~ /^-(?:dbtype|line_length)=/ ) { }
+    elsif ( $a eq "-h" || $a eq "-help" || $a eq "--help" ) {
+        print "Usage: blastdbcmd -db <name> (-info | -entry <id|all> | -entry_batch <file>)\n";
+        exit 0;
+    }
+    else {
+        die "[blastdbcmd] Error: option not supported by RMBlast 3.x shim: $a\n";
+    }
+    $i++;
+}
+
+die "[blastdbcmd] Error: -db <name> is required\n" unless $db ne "";
+
+my $dbfile = "";
+for my $cand ( $db, "$db.fa", "$db.fasta", "$db.fna" ) {
+    if ( -f $cand ) {
+        $dbfile = $cand;
+        last;
+    }
+}
+die "[blastdbcmd] Error: database not found: $db\n" unless $dbfile ne "";
+
+sub commify {
+    my ($n) = @_;
+    $n = int( $n // 0 );
+    1 while $n =~ s/^(-?\d+)(\d{3})/$1,$2/;
+    return $n;
+}
+
+# Parse FASTA index (id, defline, length) without holding entire sequences for -info/%l.
+my @records;
+my %rec_idx;
+{
+    open my $fh, "<", $dbfile or die "[blastdbcmd] Error: cannot read $dbfile: $!\n";
+    my ( $cur_id, $cur_len ) = ( undef, 0 );
+    while ( my $line = <$fh> ) {
+        if ( substr( $line, 0, 1 ) eq ">" ) {
+            if ( defined $cur_id ) {
+                $rec_idx{$cur_id} = scalar(@records);
+                push @records, { id => $cur_id, len => $cur_len };
+            }
+            my ($id) = $line =~ /^>\s*(\S*)/;
+            $cur_id  = $id // "";
+            $cur_len = 0;
+        }
+        elsif ( defined $cur_id ) {
+            $line =~ tr/ \t\r\n//d;
+            $cur_len += length($line);
+        }
+    }
+    if ( defined $cur_id ) {
+        $rec_idx{$cur_id} = scalar(@records);
+        push @records, { id => $cur_id, len => $cur_len };
+    }
+    close $fh;
+}
+
+my $out_fh = *STDOUT;
+if ( $out_file ne "" ) {
+    open $out_fh, ">", $out_file or die "[blastdbcmd] Error: cannot write $out_file: $!\n";
+}
+
+if ($info) {
+    my $seqs    = scalar(@records);
+    my $bases   = 0;
+    my $longest = 0;
+    for my $r (@records) {
+        $bases += $r->{len};
+        $longest = $r->{len} if $r->{len} > $longest;
+    }
+    my $abs_db = abs_path($dbfile) // $dbfile;
+    printf $out_fh "Database: %s\n", $abs_db;
+    printf $out_fh "\t%s sequences; %s total bases\n\n", commify($seqs), commify($bases);
+    printf $out_fh "Date: SYNTHETIC (FASTA file, MudiRepeat RMBlast 3.x shim)\tLongest sequence: %s bases\n\n",
+        commify($longest);
+    printf $out_fh "BLASTDB Version: n/a (fasta file, via MudiRepeat shim)\n\n";
+    printf $out_fh "Volumes:\n\t%s\n", $abs_db;
+    close $out_fh if $out_file ne "";
+    exit 0;
+}
+
+if ( $entry_batch ne "" ) {
+    die "[blastdbcmd] Error: entry batch file not found: $entry_batch\n" unless -f $entry_batch;
+    open my $bf, "<", $entry_batch or die "[blastdbcmd] Error: cannot read $entry_batch: $!\n";
+    my @specs;
+    my %want_ids;
+    my $had_skip = 0;
+    while ( my $line = <$bf> ) {
+        $line =~ s/^\s+|\s+$//g;
+        next if $line eq "";
+        my @f  = split /\s+/, $line;
+        my $id = $f[0];
+        if ( !exists $rec_idx{$id} ) {
+            print STDERR "Error: [blastdbcmd] Skipped $id\n";
+            $had_skip = 1;
+            next;
+        }
+        my $len = $records[ $rec_idx{$id} ]{len};
+        my ( $st, $en ) = ( 1, $len );
+        my $rng = $f[1] // "";
+        $rng = "$f[1]-$f[2]" if @f >= 3 && $f[1] =~ /^\d+$/ && $f[2] =~ /^\d+$/;
+        if ( $rng =~ /^(\d+)-(\d+)$/ ) {
+            ( $st, $en ) = ( $1 + 0, $2 + 0 );
+            if ( $st < 1 || $en < $st || $st > $len ) {
+                print STDERR "Error: [blastdbcmd] Skipped $id: interval $rng outside length $len\n";
+                $had_skip = 1;
+                next;
+            }
+            $en = $len if $en > $len;
+        }
+        $want_ids{$id} = 1;
+        push @specs, { id => $id, st => $st, en => $en };
+    }
+    close $bf;
+
+    my %seqs;
+    open my $fh, "<", $dbfile or die "[blastdbcmd] Error: cannot read $dbfile: $!\n";
+    my $cur = "";
+    while ( my $line = <$fh> ) {
+        if ( substr( $line, 0, 1 ) eq ">" ) {
+            my ($id) = $line =~ /^>\s*(\S*)/;
+            $cur = ( defined $id && $want_ids{$id} ) ? $id : "";
+            $seqs{$cur} = "" if $cur ne "";
+            next;
+        }
+        next if $cur eq "";
+        $line =~ tr/ \t\r\n//d;
+        $seqs{$cur} .= uc($line);
+    }
+    close $fh;
+
+    for my $s (@specs) {
+        my $sub = substr( $seqs{ $s->{id} }, $s->{st} - 1, $s->{en} - $s->{st} + 1 );
+        print $out_fh ">$s->{id}:$s->{st}-$s->{en}\n";
+        for ( my $p = 0 ; $p < length($sub) ; $p += 50 ) {
+            print $out_fh substr( $sub, $p, 50 ), "\n";
+        }
+    }
+    close $out_fh if $out_file ne "";
+    exit($had_skip);
+}
+
+die "[blastdbcmd] Error: one of -info, -entry, or -entry_batch is required\n"
+    unless $entry ne "";
+
+if ( $entry ne "all" && !exists $rec_idx{$entry} ) {
+    print STDERR "Error: [blastdbcmd] Entry not found: $entry\n";
+    exit 1;
+}
+
+if ( $outfmt =~ /%l/ ) {
+    for my $r (@records) {
+        next if $entry ne "all" && $r->{id} ne $entry;
+        print $out_fh "$r->{id}\t$r->{len}\n";
+    }
+}
+elsif ( $outfmt eq "" || $outfmt eq "%f" ) {
+    open my $fh, "<", $dbfile or die "[blastdbcmd] Error: cannot read $dbfile: $!\n";
+    my $emit = 0;
+    while ( my $line = <$fh> ) {
+        if ( substr( $line, 0, 1 ) eq ">" ) {
+            my ($id) = $line =~ /^>\s*(\S*)/;
+            $emit = ( $entry eq "all" || ( defined $id && $id eq $entry ) ) ? 1 : 0;
+            print $out_fh $line if $emit;
+        }
+        elsif ($emit) {
+            print $out_fh uc($line);
+        }
+    }
+    close $fh;
+}
+else {
+    die "[blastdbcmd] Error: -outfmt '$outfmt' is not supported by this shim\n";
+}
+
+close $out_fh if $out_file ne "";
+exit 0;

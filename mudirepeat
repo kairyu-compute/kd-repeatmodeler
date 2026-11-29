@@ -1,0 +1,742 @@
+#!/usr/bin/env perl
+#
+# MudiRepeat 0.1.0rc1 - Kairyu Compute CLI wrapper and resource-budgeted
+# orchestrator for Dfam-consortium/RepeatModeler 2.0.9 (OSL-2.1).
+#
+# Preserves all upstream RepeatModeler scripts, modules, matrices, and OSL-2.1
+# licensing while adding zero-configure RMBlast 3.x/patched + PumiMask +
+# TollerTR/TRF + RepeatScout + RECON discovery, --doctor diagnostics,
+# Advisory --memory-budget planning (grounded in N-gap SubjectDb RAM slopes),
+# built-in RMBlast 3.x BuildDatabase shims, and managed scratch temp cleanup.
+
+use strict;
+use warnings;
+use FindBin;
+use File::Basename qw(basename dirname);
+use File::Spec;
+use File::Temp qw(tempdir);
+use Cwd qw(abs_path);
+use POSIX qw(floor);
+
+our $MUDIREPEAT_VERSION = "0.1.0rc1";
+our $UPSTREAM_VERSION   = "2.0.9";
+our $UPSTREAM_COMMIT    = "14798c73c2c32da17576deac4689a6e586932eb6";
+
+sub resolve_home {
+    if ( defined $ENV{'MUDIREPEAT_HOME'} && -f "$ENV{'MUDIREPEAT_HOME'}/RepeatModeler" ) {
+        return abs_path( $ENV{'MUDIREPEAT_HOME'} );
+    }
+    if ( -f "$FindBin::RealBin/RepeatModeler" ) {
+        return $FindBin::RealBin;
+    }
+    my $share = File::Spec->catdir( $FindBin::RealBin, "..", "share", "mudirepeat" );
+    if ( -f "$share/RepeatModeler" ) {
+        return abs_path($share);
+    }
+    die "[MudiRepeat] Error: cannot locate RepeatModeler installation directory (set MUDIREPEAT_HOME).\n";
+}
+
+sub find_in_path {
+    my (@names) = @_;
+    my $path_env = $ENV{'PATH'} // "";
+    for my $name (@names) {
+        for my $dir ( split /:/, $path_env ) {
+            next if $dir eq "";
+            my $cand = File::Spec->catfile( $dir, $name );
+            return abs_path($cand) if -x $cand && !-d $cand;
+        }
+    }
+    return undef;
+}
+
+sub parse_byte_size {
+    my ($raw) = @_;
+    die "[MudiRepeat] Error: --memory-budget requires a size such as 8G, 16G, 32G, or 4096M.\n"
+        if !defined $raw || $raw eq "";
+    if ( $raw =~ /^\s*(\d+(?:\.\d+)?)\s*([KkMmGgTt])?(i?[Bb])?\s*$/ ) {
+        my ( $num, $unit ) = ( $1 + 0, uc( $2 // "" ) );
+        die "[MudiRepeat] Error: --memory-budget must be positive (got '$raw').\n"
+            if $num <= 0;
+        my %mult = (
+            ""  => 1,
+            "K" => 1024,
+            "M" => 1024 * 1024,
+            "G" => 1024 * 1024 * 1024,
+            "T" => 1024 * 1024 * 1024 * 1024,
+        );
+        return int( $num * $mult{$unit} );
+    }
+    die "[MudiRepeat] Error: invalid --memory-budget value '$raw' (expected e.g. 8G, 16G, 32G).\n";
+}
+
+sub detect_host_cpus {
+    if ( $^O eq "darwin" ) {
+        my $c = `sysctl -n hw.logicalcpu 2>/dev/null`;
+        return $1 + 0 if defined $c && $c =~ /(\d+)/ && $1 > 0;
+    }
+    else {
+        my $c = `nproc 2>/dev/null`;
+        return $1 + 0 if defined $c && $c =~ /(\d+)/ && $1 > 0;
+    }
+    return 4;
+}
+
+sub detect_host_ram_bytes {
+    if ( $^O eq "darwin" ) {
+        my $b = `sysctl -n hw.memsize 2>/dev/null`;
+        return $1 + 0 if defined $b && $b =~ /(\d+)/ && $1 > 0;
+    }
+    elsif ( open my $fh, "<", "/proc/meminfo" ) {
+        while ( my $line = <$fh> ) {
+            if ( $line =~ /^MemTotal:\s+(\d+)\s+kB/ ) {
+                close $fh;
+                return $1 * 1024;
+            }
+        }
+        close $fh;
+    }
+    return undef;
+}
+
+sub json_escape {
+    my ($s) = @_;
+    $s //= "";
+    $s =~ s/\\/\\\\/g;
+    $s =~ s/"/\\"/g;
+    $s =~ s/\n/\\n/g;
+    $s =~ s/\r/\\r/g;
+    $s =~ s/\t/\\t/g;
+    return $s;
+}
+
+sub resolve_rmblastn {
+    my ( $cli_rmblastn, $cli_rmblast_dir ) = @_;
+    my @candidates;
+    push @candidates, $cli_rmblastn if defined $cli_rmblastn && $cli_rmblastn ne "";
+    push @candidates, $ENV{'MUDIREPEAT_RMBLASTN'}
+        if defined $ENV{'MUDIREPEAT_RMBLASTN'} && $ENV{'MUDIREPEAT_RMBLASTN'} ne "";
+
+    my $prefer_patched = ( $ENV{'MUDIREPEAT_PREFER_PATCHED'} // "" ) eq "1";
+    my @order          = $prefer_patched
+        ? ( "rmblastn-patched", "rmblastn" )
+        : ( "rmblastn", "rmblastn-patched" );
+
+    for my $dir ( $cli_rmblast_dir, $ENV{'MUDIREPEAT_RMBLAST_DIR'}, $ENV{'RMBLAST_DIR'} ) {
+        next unless defined $dir && $dir ne "";
+        for my $b (@order) {
+            push @candidates, File::Spec->catfile( $dir, $b );
+        }
+    }
+    for my $c (@candidates) {
+        return abs_path($c) if -x $c && !-d $c;
+    }
+    return find_in_path(@order);
+}
+
+sub probe_rmblastn {
+    my ($bin) = @_;
+    my %info = (
+        found             => 0,
+        path              => $bin // "",
+        version_raw       => "",
+        major_version     => 0,
+        engine_kind       => "missing",
+        has_sparse_ngap   => 0,
+        ngap_bytes_per_bp => 8.17,
+    );
+    return \%info unless defined $bin && -x $bin;
+
+    my $ver = `"$bin" -version 2>&1`;
+    if ( !defined $ver || $ver !~ /rmblast/i ) {
+        $ver = `"$bin" --version 2>&1`;
+    }
+    $ver //= "";
+    $ver =~ s/^\s+|\s+$//g;
+    my ($first) = split /\r?\n/, $ver;
+    $first //= "";
+
+    $info{found}       = 1;
+    $info{version_raw} = $first;
+    if ( $first =~ /(\d+)\.(\d+)\.(\d+)/ ) {
+        $info{major_version} = $1 + 0;
+        if ( $1 >= 3 ) {
+            my $help = `"$bin" --help 2>&1`;
+            my $patched = ( defined $help && $help =~ /--mt-window-mb/ ) ? 1 : 0;
+            $info{has_sparse_ngap}   = $patched;
+            $info{ngap_bytes_per_bp} = $patched ? 1.92 : 8.17;
+            $info{engine_kind}       = $patched
+                ? "RMBlast 3.x (Rust, Kairyu sparse N-gap patched)"
+                : "RMBlast 3.x (Rust, stock)";
+        }
+        else {
+            $info{engine_kind}       = "NCBI RMBlast 2.x (C++)";
+            $info{ngap_bytes_per_bp} = 3.00;
+        }
+    }
+    else {
+        $info{engine_kind} = "unknown";
+    }
+    return \%info;
+}
+
+sub resolve_dustmasker {
+    my ($rmblast_bin) = @_;
+    if ( defined $rmblast_bin && -x $rmblast_bin ) {
+        my $d = dirname($rmblast_bin);
+        for my $name (qw(dustmasker-patched dustmasker)) {
+            my $c = File::Spec->catfile( $d, $name );
+            return abs_path($c) if -x $c && !-d $c;
+        }
+    }
+    return find_in_path( "dustmasker-patched", "dustmasker" );
+}
+
+sub resolve_repeatmasker_dir {
+    my ( $home, $cli_dir ) = @_;
+    for my $d (
+        $cli_dir,
+        $ENV{'MUDIREPEAT_REPEATMASKER_DIR'},
+        $ENV{'PUMIMASK_HOME'},
+        $ENV{'REPEATMASKER_DIR'},
+    ) {
+        next unless defined $d && $d ne "";
+        return abs_path($d) if -f File::Spec->catfile( $d, "RepeatMasker" );
+    }
+    # Check sibling Kairyu PumiMask checkout or PATH entry.
+    for my $prog (qw(pumimask RepeatMasker)) {
+        my $p = find_in_path($prog);
+        next unless defined $p;
+        my $dir = dirname($p);
+        return $dir if -f File::Spec->catfile( $dir, "RepeatMasker" );
+        my $share = File::Spec->catdir( $dir, "..", "share", "pumimask" );
+        return abs_path($share) if -f File::Spec->catfile( $share, "RepeatMasker" );
+    }
+    my $sibling = File::Spec->catdir( $home, "..", "..", "pumimask", "repo" );
+    return abs_path($sibling) if -f File::Spec->catfile( $sibling, "RepeatMasker" );
+    return undef;
+}
+
+sub resolve_tool_dir {
+    my ( $cli_dir, $env_primary, $env_fallback, @bins ) = @_;
+    for my $d ( $cli_dir, $ENV{$env_primary}, $ENV{$env_fallback} ) {
+        next unless defined $d && $d ne "";
+        for my $b (@bins) {
+            return abs_path($d) if -x File::Spec->catfile( $d, $b );
+        }
+    }
+    my $p = find_in_path(@bins);
+    return defined $p ? dirname($p) : undef;
+}
+
+sub build_rmblast_shim_dir {
+    my ( $home, $rmblast_bin, $dust_bin ) = @_;
+    my $shim = tempdir( "mudirepeat_rmblast_XXXXXX", TMPDIR => 1, CLEANUP => 1 );
+    symlink( $rmblast_bin, File::Spec->catfile( $shim, "rmblastn" ) )
+        or die "[MudiRepeat] Error: failed to link rmblastn: $!\n";
+
+    my $src_dir = dirname($rmblast_bin);
+    if ( defined $dust_bin && -x $dust_bin ) {
+        symlink( $dust_bin, File::Spec->catfile( $shim, "dustmasker" ) );
+    }
+    for my $tool (qw(makeblastdb blastdbcmd blastdb_aliastool blastn)) {
+        my $native = File::Spec->catfile( $src_dir, $tool );
+        my $built  = File::Spec->catfile( $home, "rmblast3-shims", $tool );
+        if ( -x $native ) {
+            symlink( $native, File::Spec->catfile( $shim, $tool ) );
+        }
+        elsif ( -x $built ) {
+            symlink( $built, File::Spec->catfile( $shim, $tool ) );
+        }
+    }
+    return $shim;
+}
+
+sub compute_budget_plan {
+    my ( $budget_bytes, $host_cpus, $rm_info, $genome_bp, $user_threads, $user_sample_max ) = @_;
+    my $budget_gib   = $budget_bytes / ( 1024 * 1024 * 1024 );
+    my $usable_bytes = int( $budget_bytes * 0.70 );
+    my $slope        = $rm_info->{ngap_bytes_per_bp};
+
+    # Reserve 45% of usable working budget for the sampled SubjectDb so RECON,
+    # RepeatScout, and RMBlast worker lookup buffers retain safe headroom.
+    my $sample_ram_cap = int( $usable_bytes * 0.45 );
+    my $max_sample_ram = int( $sample_ram_cap / $slope );
+
+    my ( $tier, $tier_threads, $tier_sample_cap, $mt_window_mb );
+    if ( $budget_gib <= 4.5 ) {
+        $tier            = "4GiB";
+        $tier_threads    = $host_cpus >= 2 ? 2 : 1;
+        $tier_sample_cap = 81_000_000;
+        $mt_window_mb    = 16;
+    }
+    elsif ( $budget_gib <= 8.5 ) {
+        $tier            = "8GiB";
+        $tier_threads    = $host_cpus >= 4 ? 4 : $host_cpus;
+        $tier_sample_cap = 160_000_000;
+        $mt_window_mb    = 32;
+    }
+    elsif ( $budget_gib <= 16.5 ) {
+        $tier            = "16GiB";
+        $tier_threads    = $host_cpus >= 8 ? 8 : $host_cpus;
+        $tier_sample_cap = 243_000_000;
+        $mt_window_mb    = 64;
+    }
+    else {
+        $tier            = "32GiB+";
+        $tier_threads    = $host_cpus >= 16 ? 16 : $host_cpus;
+        $tier_sample_cap = 270_000_000;
+        $mt_window_mb    = 64;
+    }
+
+    my $rec_sample_max = $tier_sample_cap;
+    $rec_sample_max = $max_sample_ram if $max_sample_ram < $rec_sample_max;
+    $rec_sample_max = 10_000_000      if $rec_sample_max < 10_000_000;
+
+    my $eff_threads = defined $user_threads    ? $user_threads    : $tier_threads;
+    my $eff_sample  = defined $user_sample_max ? $user_sample_max : $rec_sample_max;
+
+    my $est_sample_gib = ( $eff_sample * $slope ) / ( 1024**3 );
+    my $est_full_genome_gib =
+        defined $genome_bp && $genome_bp > 0
+        ? ( $genome_bp * $slope ) / ( 1024**3 )
+        : ( 2_400_000_000 * $slope ) / ( 1024**3 );
+
+    my @warnings;
+    if ( $rm_info->{major_version} >= 3 && !$rm_info->{has_sparse_ngap} ) {
+        push @warnings,
+            "Stock RMBlast 3.x uses ~8.17 B/bp on N-gapped genomes; apply Kairyu Patch 2 (1.92 B/bp) or shard full-genome DBs <= 250 Mb.";
+    }
+    if ( defined $user_sample_max && $user_sample_max > $max_sample_ram ) {
+        push @warnings, sprintf(
+            "Requested -genomeSampleSizeMax %d exceeds Advisory RAM ceiling (%d bp at %.2f B/bp).",
+            $user_sample_max, $max_sample_ram, $slope
+        );
+    }
+
+    return {
+        mode                       => "Advisory",
+        tier                       => $tier,
+        budget_gib                 => sprintf( "%.2f", $budget_gib ) + 0,
+        usable_budget_gib          => sprintf( "%.2f", $usable_bytes / ( 1024**3 ) ) + 0,
+        host_cpus                  => $host_cpus,
+        engine_kind                => $rm_info->{engine_kind},
+        ngap_slope_bytes_per_bp    => $slope,
+        recommended_threads        => $tier_threads,
+        effective_threads          => $eff_threads,
+        recommended_sample_max_bp  => $rec_sample_max,
+        effective_sample_max_bp    => $eff_sample,
+        recommended_mt_window_mb   => $mt_window_mb,
+        est_sample_db_gib          => sprintf( "%.3f", $est_sample_gib ) + 0,
+        est_canidae_2p4gb_db_gib   => sprintf( "%.2f", $est_full_genome_gib ) + 0,
+        warning                    => join( " ", @warnings ),
+    };
+}
+
+sub print_usage {
+    print <<"USAGE";
+MudiRepeat $MUDIREPEAT_VERSION (RepeatModeler $UPSTREAM_VERSION, OSL-2.1)
+
+Usage:
+  mudirepeat --doctor [--json]
+  mudirepeat --memory-budget <SIZE> --budget-plan [--json]
+  mudirepeat build-db -name <db_name> <fasta...>
+  mudirepeat self-align --db <db_name> [--query <fa>] [--memory-budget <SIZE>] [--out <file>]
+  mudirepeat [--memory-budget <SIZE>] [RepeatModeler options] -database <db_name>
+  mudirepeat --version
+
+MudiRepeat options:
+  --version, -V              Show MudiRepeat, upstream RepeatModeler, and RMBlast versions
+  --doctor                   Check Perl, RepModelConfig.pm, RMBlast, PumiMask/RepeatMasker,
+                             TollerTR/TRF, RepeatScout, RECON, and host CPU/RAM
+  --json                     Emit machine-readable JSON for --doctor or --budget-plan
+  --memory-budget <SIZE>     Advisory RAM budget (e.g. 8G, 16G, 32G); bounds -threads,
+                             -genomeSampleSizeMax, and RMBlast --mt-window-mb with scratch cleanup
+  --budget-plan              Print the Advisory resource plan and exit
+  --rmblast-dir <DIR>        Directory containing rmblastn / rmblastn-patched
+  --rmblastn <PATH>          Explicit path to rmblastn / rmblastn-patched binary
+  --repeatmasker-dir <DIR>   Path to PumiMask or RepeatMasker directory
+  --keep-tmp                 Retain managed scratch temp directory on exit
+  --help, -h                 Show this help message
+
+Subcommands:
+  build-db                   Run upstream BuildDatabase with automatic RMBlast 3.x FASTA shims
+  self-align                 Run RMBlast all-vs-all / consensus search (-mask_level -1 -mt_mode 1)
+                             against a BuildDatabase output under Advisory budget limits
+USAGE
+}
+
+my $home = resolve_home();
+
+my $subcmd = "";
+my @argv   = @ARGV;
+if ( @argv && ( $argv[0] eq "build-db" || $argv[0] eq "self-align" ) ) {
+    $subcmd = shift @argv;
+}
+
+my $opt_version     = 0;
+my $opt_help        = 0;
+my $opt_doctor      = 0;
+my $opt_json        = 0;
+my $opt_budget_plan = 0;
+my $opt_keep_tmp    = 0;
+my $opt_budget_raw;
+my $opt_rmblast_dir;
+my $opt_rmblastn;
+my $opt_rm_dir;
+my $opt_trf_dir;
+my $opt_rscout_dir;
+my $opt_recon_dir;
+my $opt_threads;
+my $opt_sample_max;
+my $opt_self_db;
+my $opt_self_query;
+my $opt_self_out;
+my $opt_self_matrix;
+my @pass_args;
+
+my $i = 0;
+while ( $i < @argv ) {
+    my $a = $argv[$i];
+    if    ( $a eq "--version" || $a eq "-V" ) { $opt_version = 1; }
+    elsif ( $a eq "--help"    || $a eq "-h" ) { $opt_help    = 1; }
+    elsif ( $a eq "--doctor" )                { $opt_doctor  = 1; }
+    elsif ( $a eq "--json" )                  { $opt_json    = 1; }
+    elsif ( $a eq "--budget-plan" )           { $opt_budget_plan = 1; }
+    elsif ( $a eq "--keep-tmp" )              { $opt_keep_tmp    = 1; }
+    elsif ( $a eq "--memory-budget" || $a eq "-memory-budget" ) {
+        die "[MudiRepeat] Error: --memory-budget requires a size.\n" if $i + 1 >= @argv;
+        $opt_budget_raw = $argv[ ++$i ];
+    }
+    elsif ( $a =~ /^--?memory-budget=(.+)$/ ) { $opt_budget_raw = $1; }
+    elsif ( $a eq "--rmblast-dir" || $a eq "-rmblast_dir" ) {
+        die "[MudiRepeat] Error: $a requires a directory.\n" if $i + 1 >= @argv;
+        $opt_rmblast_dir = $argv[ ++$i ];
+    }
+    elsif ( $a =~ /^--?rmblast[-_]dir=(.+)$/ ) { $opt_rmblast_dir = $1; }
+    elsif ( $a eq "--rmblastn" ) {
+        die "[MudiRepeat] Error: --rmblastn requires a binary path.\n" if $i + 1 >= @argv;
+        $opt_rmblastn = $argv[ ++$i ];
+    }
+    elsif ( $a =~ /^--rmblastn=(.+)$/ ) { $opt_rmblastn = $1; }
+    elsif ( $a eq "--repeatmasker-dir" || $a eq "-repeatmasker_dir" ) {
+        die "[MudiRepeat] Error: $a requires a directory.\n" if $i + 1 >= @argv;
+        $opt_rm_dir = $argv[ ++$i ];
+    }
+    elsif ( $a eq "-trf_dir" || $a eq "--trf-dir" ) {
+        $opt_trf_dir = $argv[ ++$i ];
+    }
+    elsif ( $a eq "-rscout_dir" || $a eq "--rscout-dir" ) {
+        $opt_rscout_dir = $argv[ ++$i ];
+    }
+    elsif ( $a eq "-recon_dir" || $a eq "--recon-dir" ) {
+        $opt_recon_dir = $argv[ ++$i ];
+    }
+    elsif ( $a eq "-threads" || $a eq "--threads" ) {
+        $opt_threads = $argv[ ++$i ] + 0;
+        push @pass_args, "-threads", $opt_threads;
+    }
+    elsif ( $a eq "-genomeSampleSizeMax" ) {
+        $opt_sample_max = $argv[ ++$i ] + 0;
+        push @pass_args, "-genomeSampleSizeMax", $opt_sample_max;
+    }
+    elsif ( $subcmd eq "self-align" && ( $a eq "--db" || $a eq "-db" ) ) {
+        $opt_self_db = $argv[ ++$i ];
+    }
+    elsif ( $subcmd eq "self-align" && ( $a eq "--query" || $a eq "-query" ) ) {
+        $opt_self_query = $argv[ ++$i ];
+    }
+    elsif ( $subcmd eq "self-align" && ( $a eq "--out" || $a eq "-out" ) ) {
+        $opt_self_out = $argv[ ++$i ];
+    }
+    elsif ( $subcmd eq "self-align" && ( $a eq "--matrix" || $a eq "-matrix" ) ) {
+        $opt_self_matrix = $argv[ ++$i ];
+    }
+    else {
+        push @pass_args, $a;
+    }
+    $i++;
+}
+
+if ($opt_help) {
+    print_usage();
+    exit 0;
+}
+
+my $rmblast_bin = resolve_rmblastn( $opt_rmblastn, $opt_rmblast_dir );
+my $rm_info     = probe_rmblastn($rmblast_bin);
+my $dust_bin    = resolve_dustmasker($rmblast_bin);
+my $rmask_dir   = resolve_repeatmasker_dir( $home, $opt_rm_dir );
+my $trf_dir     = resolve_tool_dir( $opt_trf_dir, "MUDIREPEAT_TRF_DIR", "TRF_DIR", "tollertr", "trf" );
+my $rscout_dir  = resolve_tool_dir( $opt_rscout_dir, "MUDIREPEAT_RSCOUT_DIR", "RSCOUT_DIR", "RepeatScout" );
+my $recon_dir   = resolve_tool_dir( $opt_recon_dir, "MUDIREPEAT_RECON_DIR", "RECON_DIR", "eledef" );
+my $ram_dir     = resolve_tool_dir( undef, "MUDIREPEAT_RAM_DIR", "REPEATAFTERME_DIR", "RAMExtend" );
+my $cdhit_dir   = resolve_tool_dir( undef, "MUDIREPEAT_CDHIT_DIR", "CDHIT_DIR", "cd-hit" );
+my $host_cpus   = detect_host_cpus();
+my $host_ram    = detect_host_ram_bytes();
+
+if ($opt_version) {
+    my $eng = $rm_info->{found} ? $rm_info->{version_raw} : "not found";
+    print "MudiRepeat $MUDIREPEAT_VERSION (RepeatModeler $UPSTREAM_VERSION, OSL-2.1, upstream "
+        . substr( $UPSTREAM_COMMIT, 0, 7 )
+        . "; rmblastn: $eng)\n";
+    exit 0;
+}
+
+if ($opt_doctor) {
+    my $cfg_ok = 0;
+    {
+        local @INC = ( $home, @INC );
+        eval { require RepModelConfig; $cfg_ok = 1; };
+    }
+    my $core_ready = ( $cfg_ok && $rm_info->{found} && -f "$home/BuildDatabase" && -f "$home/RepeatModeler" ) ? 1 : 0;
+    my $full_ready = ( $core_ready && defined $rmask_dir && defined $trf_dir && defined $rscout_dir && defined $recon_dir && defined $ram_dir && defined $cdhit_dir ) ? 1 : 0;
+    my $ram_gib = defined $host_ram ? sprintf( "%.2f", $host_ram / ( 1024**3 ) ) : "unknown";
+
+    if ($opt_json) {
+        printf(
+            "{\n"
+            . "  \"tool\": \"mudirepeat\",\n"
+            . "  \"version\": \"%s\",\n"
+            . "  \"upstream_version\": \"%s\",\n"
+            . "  \"license\": \"OSL-2.1\",\n"
+            . "  \"perl_version\": \"%s\",\n"
+            . "  \"repmodel_config_ok\": %s,\n"
+            . "  \"rmblastn_found\": %s,\n"
+            . "  \"rmblastn_path\": \"%s\",\n"
+            . "  \"rmblastn_version\": \"%s\",\n"
+            . "  \"rmblastn_engine_kind\": \"%s\",\n"
+            . "  \"rmblastn_sparse_ngap_patched\": %s,\n"
+            . "  \"dustmasker_found\": %s,\n"
+            . "  \"pumimask_repeatmasker_dir\": \"%s\",\n"
+            . "  \"trf_tollertr_dir\": \"%s\",\n"
+            . "  \"repeatscout_dir\": \"%s\",\n"
+            . "  \"recon_dir\": \"%s\",\n"
+            . "  \"repeatafterme_dir\": \"%s\",\n"
+            . "  \"cdhit_dir\": \"%s\",\n"
+            . "  \"host_cpus\": %d,\n"
+            . "  \"host_ram_gib\": %s,\n"
+            . "  \"core_db_and_search_ready\": %s,\n"
+            . "  \"full_denovo_pipeline_ready\": %s\n"
+            . "}\n",
+            json_escape($MUDIREPEAT_VERSION),
+            json_escape($UPSTREAM_VERSION),
+            json_escape("$^V"),
+            $cfg_ok ? "true" : "false",
+            $rm_info->{found} ? "true" : "false",
+            json_escape( $rm_info->{path} ),
+            json_escape( $rm_info->{version_raw} ),
+            json_escape( $rm_info->{engine_kind} ),
+            $rm_info->{has_sparse_ngap} ? "true" : "false",
+            defined $dust_bin ? "true" : "false",
+            json_escape( $rmask_dir  // "" ),
+            json_escape( $trf_dir    // "" ),
+            json_escape( $rscout_dir // "" ),
+            json_escape( $recon_dir  // "" ),
+            json_escape( $ram_dir    // "" ),
+            json_escape( $cdhit_dir  // "" ),
+            $host_cpus,
+            ( $ram_gib eq "unknown" ? "null" : $ram_gib ),
+            $core_ready ? "true" : "false",
+            $full_ready ? "true" : "false"
+        );
+    }
+    else {
+        print "MudiRepeat $MUDIREPEAT_VERSION Doctor (RepeatModeler $UPSTREAM_VERSION, OSL-2.1)\n";
+        print "  Perl interpreter       : $^X ($^V)\n";
+        print "  RepModelConfig.pm      : " . ( $cfg_ok ? "OK" : "MISSING/INVALID" ) . "\n";
+        print "  RMBlast engine         : "
+            . ( $rm_info->{found}
+                ? "OK [$rm_info->{engine_kind}] ($rm_info->{version_raw}) at $rm_info->{path}"
+                : "MISSING (set MUDIREPEAT_RMBLAST_DIR or MUDIREPEAT_RMBLASTN)" )
+            . "\n";
+        print "  dustmasker             : " . ( defined $dust_bin  ? "OK ($dust_bin)"  : "OPTIONAL/NOT FOUND" ) . "\n";
+        print "  PumiMask/RepeatMasker  : " . ( defined $rmask_dir ? "OK ($rmask_dir)" : "NOT FOUND (set MUDIREPEAT_REPEATMASKER_DIR)" ) . "\n";
+        print "  TollerTR / TRF         : " . ( defined $trf_dir   ? "OK ($trf_dir)"   : "EXTERNAL OPTIONAL (needed for full de-novo RepeatModeler)" ) . "\n";
+        print "  RepeatScout            : " . ( defined $rscout_dir ? "OK ($rscout_dir)" : "EXTERNAL OPTIONAL (not bundled; needed for Round 1 de-novo)" ) . "\n";
+        print "  RECON                  : " . ( defined $recon_dir  ? "OK ($recon_dir)"  : "EXTERNAL OPTIONAL (not bundled; needed for Rounds 2-5 de-novo)" ) . "\n";
+        print "  RepeatAfterMe / CD-HIT : "
+            . ( defined $ram_dir   ? "RAMExtend=OK " : "RAMExtend=EXTERNAL " )
+            . ( defined $cdhit_dir ? "cd-hit=OK"     : "cd-hit=EXTERNAL" )
+            . "\n";
+        print "  Host resources         : $host_cpus logical CPUs, ${ram_gib} GiB RAM\n";
+        print "  Core BuildDB + RMBlast : " . ( $core_ready ? "READY" : "NOT READY" ) . "\n";
+        print "  Full de-novo pipeline  : " . ( $full_ready ? "READY" : "PARTIAL (install external RECON, RepeatScout, TRF, RepeatAfterMe, CD-HIT)" ) . "\n";
+    }
+    exit( $core_ready ? 0 : 1 );
+}
+
+my $plan;
+if ( defined $opt_budget_raw || $opt_budget_plan ) {
+    my $budget_bytes = defined $opt_budget_raw
+        ? parse_byte_size($opt_budget_raw)
+        : ( $host_ram // ( 16 * 1024 * 1024 * 1024 ) );
+    $plan = compute_budget_plan( $budget_bytes, $host_cpus, $rm_info, undef, $opt_threads, $opt_sample_max );
+
+    if ($opt_budget_plan) {
+        if ($opt_json) {
+            printf(
+                "{\n"
+                . "  \"mode\": \"%s\",\n"
+                . "  \"tier\": \"%s\",\n"
+                . "  \"budget_gib\": %.2f,\n"
+                . "  \"usable_budget_gib\": %.2f,\n"
+                . "  \"host_cpus\": %d,\n"
+                . "  \"engine_kind\": \"%s\",\n"
+                . "  \"ngap_slope_bytes_per_bp\": %.2f,\n"
+                . "  \"recommended_threads\": %d,\n"
+                . "  \"effective_threads\": %d,\n"
+                . "  \"recommended_sample_max_bp\": %d,\n"
+                . "  \"effective_sample_max_bp\": %d,\n"
+                . "  \"recommended_mt_window_mb\": %d,\n"
+                . "  \"est_sample_db_gib\": %.3f,\n"
+                . "  \"est_canidae_2p4gb_db_gib\": %.2f,\n"
+                . "  \"warning\": \"%s\"\n"
+                . "}\n",
+                json_escape( $plan->{mode} ),
+                json_escape( $plan->{tier} ),
+                $plan->{budget_gib},
+                $plan->{usable_budget_gib},
+                $plan->{host_cpus},
+                json_escape( $plan->{engine_kind} ),
+                $plan->{ngap_slope_bytes_per_bp},
+                $plan->{recommended_threads},
+                $plan->{effective_threads},
+                $plan->{recommended_sample_max_bp},
+                $plan->{effective_sample_max_bp},
+                $plan->{recommended_mt_window_mb},
+                $plan->{est_sample_db_gib},
+                $plan->{est_canidae_2p4gb_db_gib},
+                json_escape( $plan->{warning} )
+            );
+        }
+        else {
+            print "MudiRepeat Advisory Memory Budget Plan ($plan->{tier}, $plan->{budget_gib} GiB budget, $plan->{usable_budget_gib} GiB usable)\n";
+            print "  Engine                    : $plan->{engine_kind} ($plan->{ngap_slope_bytes_per_bp} B/bp N-gap slope)\n";
+            print "  Threads (-threads)        : $plan->{effective_threads} (recommended: $plan->{recommended_threads})\n";
+            print "  Max sample (-genomeSampleSizeMax): $plan->{effective_sample_max_bp} bp (est. $plan->{est_sample_db_gib} GiB)\n";
+            print "  RMBlast --mt-window-mb    : $plan->{recommended_mt_window_mb} MiB\n";
+            print "  Projected 2.4 Gb Canidae  : $plan->{est_canidae_2p4gb_db_gib} GiB\n";
+            print "  Warning                   : $plan->{warning}\n" if $plan->{warning} ne "";
+        }
+        exit 0;
+    }
+}
+
+# Managed scratch temp directory cleaned automatically on exit unless --keep-tmp.
+my $scratch_tmp = tempdir(
+    "mudirepeat_scratch_XXXXXX",
+    TMPDIR  => 1,
+    CLEANUP => ( $opt_keep_tmp ? 0 : 1 ),
+);
+$ENV{'TMPDIR'} = $scratch_tmp;
+
+if ( $subcmd eq "build-db" ) {
+    die "[MudiRepeat] Error: rmblastn not found (run 'mudirepeat --doctor').\n" unless $rm_info->{found};
+    my $shim = build_rmblast_shim_dir( $home, $rm_info->{path}, $dust_bin );
+    my @cmd = ( $^X, "-I", $home );
+    push @cmd, "-I", $rmask_dir if defined $rmask_dir;
+    push @cmd, File::Spec->catfile( $home, "BuildDatabase" ), "-rmblast_dir", $shim;
+    push @cmd, "-repeatmasker_dir", $rmask_dir if defined $rmask_dir;
+    push @cmd, @pass_args;
+    my $rc = system(@cmd);
+    die "[MudiRepeat] Error: failed to invoke BuildDatabase: $!\n" if $rc == -1;
+    exit( $rc >> 8 );
+}
+
+if ( $subcmd eq "self-align" ) {
+    die "[MudiRepeat] Error: rmblastn not found (run 'mudirepeat --doctor').\n" unless $rm_info->{found};
+    die "[MudiRepeat] Error: self-align requires --db <path>.\n" unless defined $opt_self_db && $opt_self_db ne "";
+    my $query_path = defined $opt_self_query ? $opt_self_query : $opt_self_db;
+    my $matrix_path = defined $opt_self_matrix
+        ? $opt_self_matrix
+        : File::Spec->catfile( $home, "Matrices", "ncbi", "nt", "comparison.matrix" );
+    die "[MudiRepeat] Error: matrix not found at $matrix_path.\n" unless -f $matrix_path;
+
+    my $threads = defined $opt_threads
+        ? $opt_threads
+        : ( defined $plan ? $plan->{recommended_threads} : ( $host_cpus >= 4 ? 4 : $host_cpus ) );
+    my @cmd = (
+        $rm_info->{path},
+        "-db", $opt_self_db,
+        "-query", $query_path,
+        "-matrix", $matrix_path,
+        "-gapopen", "20",
+        "-gapextend", "5",
+        "-word_size", "7",
+        "-min_raw_gapped_score", "200",
+        "-complexity_adjust",
+        "-dust", "no",
+        "-mask_level", "-1",
+        "-mt_mode", "1",
+        "-num_threads", $threads,
+        "-outfmt", "6 score perc_sub perc_query_gap perc_db_gap qseqid qstart qend qlen sstrand sseqid sstart send slen kdiv",
+    );
+    if ( $rm_info->{has_sparse_ngap} && defined $plan ) {
+        push @cmd, "--mt-window-mb", $plan->{recommended_mt_window_mb};
+    }
+    if ( defined $plan ) {
+        print STDERR sprintf(
+            "[MudiRepeat] Advisory budget=%s (%s): self-align threads=%d mt_window_mb=%d [%s]\n",
+            $opt_budget_raw, $plan->{tier}, $threads, $plan->{recommended_mt_window_mb}, $plan->{engine_kind}
+        );
+    }
+    my $rc;
+    if ( defined $opt_self_out && $opt_self_out ne "" ) {
+        open my $save_out, ">&", \*STDOUT or die $!;
+        open STDOUT, ">", $opt_self_out or die "[MudiRepeat] Error: cannot write $opt_self_out: $!\n";
+        $rc = system(@cmd);
+        open STDOUT, ">&", $save_out or die $!;
+        close $save_out;
+    }
+    else {
+        $rc = system(@cmd);
+    }
+    die "[MudiRepeat] Error: failed to invoke rmblastn: $!\n" if $rc == -1;
+    exit( $rc >> 8 );
+}
+
+if ( !@pass_args ) {
+    print_usage();
+    exit 1;
+}
+
+# Full RepeatModeler orchestration with budget defaults and dependency checks.
+die "[MudiRepeat] Error: rmblastn not found (run 'mudirepeat --doctor').\n" unless $rm_info->{found};
+my @missing_ext;
+push @missing_ext, "PumiMask/RepeatMasker (MUDIREPEAT_REPEATMASKER_DIR)" unless defined $rmask_dir;
+push @missing_ext, "TRF/TollerTR (TRF_DIR)"                              unless defined $trf_dir;
+push @missing_ext, "RepeatScout (RSCOUT_DIR)"                            unless defined $rscout_dir;
+push @missing_ext, "RECON (RECON_DIR)"                                   unless defined $recon_dir;
+if (@missing_ext) {
+    die "[MudiRepeat] Error: full de-novo RepeatModeler execution requires external dependencies not currently installed:\n  - "
+        . join( "\n  - ", @missing_ext )
+        . "\nRun 'mudirepeat --doctor' to inspect available stages (build-db and self-align run with RMBlast alone).\n";
+}
+
+my $shim = build_rmblast_shim_dir( $home, $rm_info->{path}, $dust_bin );
+my @rmod_cmd = ( $^X, "-I", $home, "-I", $rmask_dir, File::Spec->catfile( $home, "RepeatModeler" ) );
+push @rmod_cmd, "-rmblast_dir", $shim;
+push @rmod_cmd, "-repeatmasker_dir", $rmask_dir;
+push @rmod_cmd, "-trf_dir", $trf_dir;
+push @rmod_cmd, "-rscout_dir", $rscout_dir;
+push @rmod_cmd, "-recon_dir", $recon_dir;
+push @rmod_cmd, "-repeatafterme_dir", $ram_dir if defined $ram_dir;
+push @rmod_cmd, "-cdhit_dir", $cdhit_dir       if defined $cdhit_dir;
+
+if ( defined $plan ) {
+    push @rmod_cmd, "-threads", $plan->{recommended_threads}
+        unless defined $opt_threads;
+    push @rmod_cmd, "-genomeSampleSizeMax", $plan->{recommended_sample_max_bp}
+        unless defined $opt_sample_max;
+    print STDERR sprintf(
+        "[MudiRepeat] Advisory budget=%s (%s): -threads %d -genomeSampleSizeMax %d scratch=%s [%s]\n",
+        $opt_budget_raw, $plan->{tier}, $plan->{effective_threads},
+        $plan->{effective_sample_max_bp}, $scratch_tmp, $plan->{engine_kind}
+    );
+    print STDERR "[MudiRepeat] Advisory warning: $plan->{warning}\n" if $plan->{warning} ne "";
+}
+
+push @rmod_cmd, @pass_args;
+my $rc = system(@rmod_cmd);
+die "[MudiRepeat] Error: failed to execute RepeatModeler: $!\n" if $rc == -1;
+exit( $rc >> 8 );

@@ -1,0 +1,60 @@
+name: MudiRepeat Three-Platform Verification CI
+
+on:
+  push:
+    branches: ["main", "release/**"]
+    tags: ["v*"]
+  pull_request:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: verify (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: macos-15
+            label: macos-arm64
+          - os: ubuntu-24.04-arm
+            label: linux-arm64
+          - os: ubuntu-24.04
+            label: linux-x86_64
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install build tools (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential perl python3
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+
+      - name: Build Dfam RMBlast 3.1.0 engine and fetch RepeatMasker v4.2.6 Perl modules
+        shell: bash
+        run: |
+          git clone --depth 1 --branch 3.1.0 https://github.com/Dfam-consortium/RMBlast.git "${RUNNER_TEMP}/rmblast-src"
+          cargo build --release --bins --manifest-path "${RUNNER_TEMP}/rmblast-src/Cargo.toml"
+          mkdir -p "${RUNNER_TEMP}/rmblast-bin"
+          cp "${RUNNER_TEMP}/rmblast-src/target/release/rmblastn" "${RUNNER_TEMP}/rmblast-bin/rmblastn"
+          cp "${RUNNER_TEMP}/rmblast-src/target/release/dustmasker" "${RUNNER_TEMP}/rmblast-bin/dustmasker"
+          git clone --depth 1 --branch v4.2.6 https://github.com/Dfam-consortium/RepeatMasker.git "${RUNNER_TEMP}/repeatmasker"
+          echo "MUDIREPEAT_RMBLAST_DIR=${RUNNER_TEMP}/rmblast-bin" >> "${GITHUB_ENV}"
+          echo "MUDIREPEAT_REPEATMASKER_DIR=${RUNNER_TEMP}/repeatmasker" >> "${GITHUB_ENV}"
+          "${RUNNER_TEMP}/rmblast-bin/rmblastn" -version
+
+      - name: Run MudiRepeat syntax, doctor, budget, BuildDatabase, and RMBlast tests
+        shell: bash
+        run: |
+          chmod +x mudirepeat rmblast3-shims/makeblastdb rmblast3-shims/blastdbcmd tests/ci_mudirepeat_test.py
+          make check REPEATMASKER_INC="${MUDIREPEAT_REPEATMASKER_DIR}"
+          python3 tests/ci_mudirepeat_test.py
