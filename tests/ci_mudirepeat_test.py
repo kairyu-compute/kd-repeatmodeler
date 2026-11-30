@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Self-contained CI and regression test suite for MudiRepeat 0.1.0rc1."""
+"""Self-contained CI and regression test suite for MudiRepeat 0.1.0rc2."""
 
 from __future__ import annotations
 
@@ -89,7 +89,7 @@ def main() -> int:
 
     # 2. --version and --doctor
     ver = run([str(MUDIREPEAT), "--version"])
-    assert "MudiRepeat 0.1.0rc1" in ver.stdout and "RepeatModeler 2.0.9" in ver.stdout, ver.stdout
+    assert "MudiRepeat 0.1.0rc2" in ver.stdout and "RepeatModeler 2.0.9" in ver.stdout, ver.stdout
     assert doc["repmodel_config_ok"] is True, doc
     assert doc["rmblastn_found"] is True, f"rmblastn required for CI test: {doc}"
     assert doc["core_db_and_search_ready"] is True, doc
@@ -108,6 +108,31 @@ def main() -> int:
         plans[budget] = plan
     assert plans["8G"]["recommended_sample_max_bp"] <= plans["16G"]["recommended_sample_max_bp"] <= plans["32G"]["recommended_sample_max_bp"]
     print("[PASS] --memory-budget Advisory plans (8G / 16G / 32G)")
+
+    # 3b. Regression: kd-trf & kd-repeatmasker resolution on kd-only PATH and bogus --memory-budget rejection
+    with tempfile.TemporaryDirectory(prefix="mudirepeat-kd-") as kd_tmp:
+        kd_bin = Path(kd_tmp) / "bin"
+        kd_bin.mkdir()
+        kd_trf = kd_bin / "kd-trf"
+        kd_trf.write_text("#!/bin/sh\necho kd-trf\n", encoding="utf-8")
+        kd_trf.chmod(0o755)
+        kd_rm_dir = Path(kd_tmp) / "rm_home"
+        kd_rm_dir.mkdir()
+        (kd_rm_dir / "RepeatMasker").write_text("#!/usr/bin/env perl\n", encoding="utf-8")
+        kd_rm_bin = kd_rm_dir / "kd-repeatmasker"
+        kd_rm_bin.write_text("#!/bin/sh\necho kd-repeatmasker\n", encoding="utf-8")
+        kd_rm_bin.chmod(0o755)
+        (kd_bin / "kd-repeatmasker").symlink_to(kd_rm_bin)
+        kd_env = dict(os.environ)
+        kd_env["PATH"] = f"{kd_bin}:/usr/bin:/bin"
+        for k in ("MUDIREPEAT_TRF_DIR", "TRF_DIR", "MUDIREPEAT_REPEATMASKER_DIR", "PUMIMASK_HOME", "REPEATMASKER_DIR"):
+            kd_env.pop(k, None)
+        doc_kd = json.loads(run([str(MUDIREPEAT), "--doctor", "--json"], env=kd_env, check=False).stdout)
+        assert doc_kd["trf_tollertr_dir"] == str(kd_bin.resolve()), doc_kd
+        assert doc_kd["pumimask_repeatmasker_dir"] == str(kd_rm_dir.resolve()), doc_kd
+        bad_mb = run([str(MUDIREPEAT), "--memory-budget", "bogus_xyz", "--doctor"], check=False)
+        assert bad_mb.returncode != 0 and "invalid --memory-budget" in bad_mb.stderr, bad_mb
+    print("[PASS] kd-trf/kd-repeatmasker PATH resolution and bogus --memory-budget rejection")
 
     # 4. Upstream BuildDatabase + RMBlast self-align integration on N-gapped genome
     with tempfile.TemporaryDirectory(prefix="mudirepeat-ci-") as tmp:
@@ -148,7 +173,7 @@ def main() -> int:
         assert (prefix / "bin" / "mudirepeat").is_file()
         assert not (prefix / "bin" / "RepeatModeler").exists()
         inst_ver = run([str(prefix / "bin" / "mudirepeat"), "--version"])
-        assert "MudiRepeat 0.1.0rc1" in inst_ver.stdout
+        assert "MudiRepeat 0.1.0rc2" in inst_ver.stdout
 
         print(f"[PASS] BuildDatabase + RMBlast search integration ({len(lines)} hits on {planted} planted copies, side-by-side install clean)")
 

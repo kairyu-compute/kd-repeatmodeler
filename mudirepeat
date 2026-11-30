@@ -1,6 +1,6 @@
 #!/usr/bin/env perl
 #
-# MudiRepeat 0.1.0rc1 - Kairyu Compute CLI wrapper and resource-budgeted
+# MudiRepeat 0.1.0rc2 - Kairyu Compute CLI wrapper and resource-budgeted
 # orchestrator for Dfam-consortium/RepeatModeler 2.0.9 (OSL-2.1).
 #
 # Preserves all upstream RepeatModeler scripts, modules, matrices, and OSL-2.1
@@ -18,7 +18,7 @@ use File::Temp qw(tempdir);
 use Cwd qw(abs_path);
 use POSIX qw(floor);
 
-our $MUDIREPEAT_VERSION = "0.1.0rc1";
+our $MUDIREPEAT_VERSION = "0.1.0rc2";
 our $UPSTREAM_VERSION   = "2.0.9";
 our $UPSTREAM_COMMIT    = "14798c73c2c32da17576deac4689a6e586932eb6";
 
@@ -203,7 +203,7 @@ sub resolve_repeatmasker_dir {
         return abs_path($d) if -f File::Spec->catfile( $d, "RepeatMasker" );
     }
     # Check sibling Kairyu PumiMask checkout or PATH entry.
-    for my $prog (qw(pumimask RepeatMasker)) {
+    for my $prog (qw(kd-repeatmasker pumimask RepeatMasker)) {
         my $p = find_in_path($prog);
         next unless defined $p;
         my $dir = dirname($p);
@@ -466,7 +466,7 @@ my $rmblast_bin = resolve_rmblastn( $opt_rmblastn, $opt_rmblast_dir );
 my $rm_info     = probe_rmblastn($rmblast_bin);
 my $dust_bin    = resolve_dustmasker($rmblast_bin);
 my $rmask_dir   = resolve_repeatmasker_dir( $home, $opt_rm_dir );
-my $trf_dir     = resolve_tool_dir( $opt_trf_dir, "MUDIREPEAT_TRF_DIR", "TRF_DIR", "tollertr", "trf" );
+my $trf_dir     = resolve_tool_dir( $opt_trf_dir, "MUDIREPEAT_TRF_DIR", "TRF_DIR", "kd-trf", "tollertr", "trf" );
 my $rscout_dir  = resolve_tool_dir( $opt_rscout_dir, "MUDIREPEAT_RSCOUT_DIR", "RSCOUT_DIR", "RepeatScout" );
 my $recon_dir   = resolve_tool_dir( $opt_recon_dir, "MUDIREPEAT_RECON_DIR", "RECON_DIR", "eledef" );
 my $ram_dir     = resolve_tool_dir( undef, "MUDIREPEAT_RAM_DIR", "REPEATAFTERME_DIR", "RAMExtend" );
@@ -480,6 +480,10 @@ if ($opt_version) {
         . substr( $UPSTREAM_COMMIT, 0, 7 )
         . "; rmblastn: $eng)\n";
     exit 0;
+}
+
+if ( defined $opt_budget_raw && lc($opt_budget_raw) ne "auto" ) {
+    parse_byte_size($opt_budget_raw);
 }
 
 if ($opt_doctor) {
@@ -567,7 +571,7 @@ if ($opt_doctor) {
 
 my $plan;
 if ( defined $opt_budget_raw || $opt_budget_plan ) {
-    my $budget_bytes = defined $opt_budget_raw
+    my $budget_bytes = ( defined $opt_budget_raw && lc($opt_budget_raw) ne "auto" )
         ? parse_byte_size($opt_budget_raw)
         : ( $host_ram // ( 16 * 1024 * 1024 * 1024 ) );
     $plan = compute_budget_plan( $budget_bytes, $host_cpus, $rm_info, undef, $opt_threads, $opt_sample_max );
